@@ -14,15 +14,55 @@ const STORAGE_KEY = "workTracker.v1";
    This is the ONE place that decides the daily score. Change the math
    here and the whole app updates.
 
-   Right now: score = (planned steps you finished / planned steps) x 100.
+   Right now:
+     1. Plan points = (planned steps you finished / planned steps) x 100.
+     2. Focus bonus = up to FOCUS_BONUS_MAX extra points for following
+        through on your timer goals that day. It can only ADD points, so
+        using the timer can never make your score lower than skipping it.
+     3. The total is capped at 100.
    Time estimates are NOT used, so they never count for or against you.
 
    `plan` is a list of { id, text, itemText, estimateMinutes, done, completedAt }
+   `sessions` is the list of timer sessions from that day.
    ===================================================================== */
-function calculateScore(plan) {
+const FOCUS_BONUS_MAX = 15;
+
+// A session counts as met if you reached the goal time, or finished the
+// task early with "Stop and check off" (getting it done is the real goal).
+function sessionMet(session) {
+  return !!session.completed || session.elapsedMs >= session.goalMinutes * 60000;
+}
+
+// Of the time you committed to on the timer, how much did you deliver? (0 to 1)
+// Returns null when you didn't use the timer.
+function focusFollowThrough(sessions) {
+  const committed = sessions.reduce((sum, s) => sum + s.goalMinutes * 60000, 0);
+  if (!committed) return null;
+  const delivered = sessions.reduce((sum, s) => {
+    const goal = s.goalMinutes * 60000;
+    return sum + (sessionMet(s) ? goal : Math.min(s.elapsedMs, goal));
+  }, 0);
+  return delivered / committed;
+}
+
+function scoreBreakdown(plan, sessions = []) {
   if (!plan.length) return null;
   const completed = plan.filter((p) => p.done).length;
-  return Math.round((completed / plan.length) * 100);
+  const planPoints = Math.round((completed / plan.length) * 100);
+  const focus = focusFollowThrough(sessions);
+  const bonus = focus === null ? 0 : focus * FOCUS_BONUS_MAX;
+  const score = Math.min(100, Math.round(planPoints + bonus));
+  return { score, planPoints, bonusPoints: score - planPoints, focus };
+}
+
+function calculateScore(plan, sessions = []) {
+  const breakdown = scoreBreakdown(plan, sessions);
+  return breakdown ? breakdown.score : null;
+}
+
+// Timer sessions that started after this day began.
+function sessionsDuringDay(day) {
+  return state.sessions.filter((s) => s.startedAt >= day.startedAt);
 }
 
 /* ---------------------------------------------------------------------
@@ -77,6 +117,10 @@ const ui = {
   focusSelector: null,     // element to focus after the next render
   timerPreselect: null,    // task to preselect on the Timer tab
   deadlineEditId: null,    // item whose deadline editor is open
+  noteEditId: null,        // item or step whose note is being edited
+  noteDraft: null,         // unsaved note text, kept across re-renders
+  historyMonth: null,      // { year, month } shown on the History calendar (null = this month)
+  historyDate: null,       // "YYYY-MM-DD" picked when a date has more than one finished day
 };
 
 /* ---------------------------------------------------------------------
@@ -193,6 +237,7 @@ function snapUnit({ unit, item }) {
     done: !!unit.done,
     completedAt: unit.completedAt || null,
     dueText: dueText(item),
+    comment: unit.comment || "",
   };
 }
 
@@ -275,6 +320,29 @@ function saveEdit(id) {
   render();
 }
 
+function saveNote(id) {
+  const input = document.querySelector(`[data-note-input="${id}"]`);
+  const found = findAnything(id);
+  if (found && input) {
+    found.target.comment = input.value.trim();
+    saveState();
+  }
+  ui.noteEditId = null;
+  ui.noteDraft = null;
+  render();
+}
+
+function deleteNote(id) {
+  const found = findAnything(id);
+  if (found) {
+    found.target.comment = "";
+    saveState();
+  }
+  ui.noteEditId = null;
+  ui.noteDraft = null;
+  render();
+}
+
 function deleteById(id) {
   const found = findAnything(id);
   if (!found) return;
@@ -318,13 +386,16 @@ function planStats(day) {
     .map((id) => units.find((u) => u.unit.id === id))
     .filter(Boolean);
   const done = planned.filter((p) => p.unit.done);
+  const daySessions = sessionsDuringDay(day);
   return {
     total: planned.length,
     done: done.length,
     plannedMinutes: planned.reduce((s, p) => s + (p.unit.estimateMinutes || 0), 0),
     completedMinutes: done.reduce((s, p) => s + (p.unit.estimateMinutes || 0), 0),
     missingEstimates: planned.filter((p) => !p.unit.estimateMinutes).length,
-    score: calculateScore(planned.map(snapUnit)),
+    score: calculateScore(planned.map(snapUnit), daySessions),
+    timedTotal: daySessions.length,
+    timedMet: daySessions.filter(sessionMet).length,
   };
 }
 
@@ -349,11 +420,23 @@ function buildSummary(day, endedAt) {
 
   const sumMinutes = (list) => list.reduce((s, p) => s + p.estimateMinutes, 0);
 
+  const sessions = sessionsDuringDay(day);
+  const breakdown = scoreBreakdown(plan, sessions);
+
   return {
     id: day.id,
     startedAt: day.startedAt,
     endedAt,
-    score: calculateScore(plan),
+    score: breakdown ? breakdown.score : null,
+    scoreParts: breakdown ? { plan: breakdown.planPoints, bonus: breakdown.bonusPoints } : null,
+    timed: sessions.slice().reverse().map((x) => ({
+      text: x.text,
+      itemText: x.itemText,
+      goalMinutes: x.goalMinutes,
+      elapsedMs: x.elapsedMs,
+      completed: !!x.completed,
+      met: sessionMet(x),
+    })),
     plan,
     bonus,
     remaining,
@@ -366,7 +449,12 @@ function buildSummary(day, endedAt) {
 function endDay() {
   const day = state.currentDay;
   if (!day) return;
-  if (!confirm("End your day and see your summary?")) return;
+  const timerRunning = !!state.timer;
+  const message = timerRunning
+    ? "Your timer is still running. Ending the day will stop it and save the session. Continue?"
+    : "End your day and see your summary?";
+  if (!confirm(message)) return;
+  if (timerRunning) logTimerSession(false);
   const record = buildSummary(day, nowISO());
   state.history.unshift(record);
   state.currentDay = null;
@@ -426,6 +514,7 @@ function dayStatsHtml(day) {
     <div class="stat"><span class="stat-num">${s.done} of ${s.total}</span><span class="stat-label">planned steps done</span></div>
     <div class="stat"><span class="stat-num">${fmtHours(s.plannedMinutes)}</span><span class="stat-label">estimated work today</span></div>
     <div class="stat"><span class="stat-num">${fmtHours(s.completedMinutes)}</span><span class="stat-label">of that finished</span></div>
+    ${s.timedTotal ? `<div class="stat"><span class="stat-num">${s.timedMet} of ${s.timedTotal}</span><span class="stat-label">timer goals met</span></div>` : ""}
     ${s.missingEstimates ? `<p class="hint">${s.missingEstimates} planned ${s.missingEstimates === 1 ? "step has" : "steps have"} no estimate, so ${s.missingEstimates === 1 ? "it counts" : "they count"} as 0 min.</p>` : ""}`;
 }
 
@@ -461,6 +550,31 @@ function renderDayBar() {
     </section>`;
 }
 
+/* Notes: one free-text note per work item and per step */
+function noteButton(target) {
+  if (ui.noteEditId === target.id) return "";
+  return `<button class="link-btn" data-action="note-edit" data-id="${target.id}">${target.comment ? "Edit note" : "Add note"}</button>`;
+}
+
+function noteHtml(target, cls) {
+  if (ui.noteEditId === target.id) {
+    const text = ui.noteDraft !== null ? ui.noteDraft : target.comment || "";
+    return `
+      <div class="${cls}">
+        <div class="note-editor">
+          <textarea data-note-input="${target.id}" rows="3" maxlength="2000" placeholder="Write a note" aria-label="Note">${esc(text)}</textarea>
+          <div class="note-actions">
+            <button class="btn small primary" data-action="save-note" data-id="${target.id}">Save note</button>
+            <button class="btn small" data-action="cancel-note">Cancel</button>
+            ${target.comment ? `<button class="link-btn danger" data-action="delete-note" data-id="${target.id}">Delete note</button>` : ""}
+          </div>
+        </div>
+      </div>`;
+  }
+  if (!target.comment) return "";
+  return `<div class="${cls}"><div class="note">${esc(target.comment)}</div></div>`;
+}
+
 function renderStep(step) {
   const editing = ui.editingId === step.id;
   return `
@@ -474,8 +588,10 @@ function renderStep(step) {
         ${estInput(step)}
         ${timerButton(step.id, step.done)}
         ${planButton(step.id, step.done)}
+        ${noteButton(step)}
         ${rowActions(step.id)}
       </div>
+      ${noteHtml(step, "step-note")}
     </li>`;
 }
 
@@ -505,9 +621,11 @@ function renderItem(item) {
           ${hasSteps ? "" : timerButton(item.id, done)}
           ${hasSteps ? "" : planButton(item.id, done)}
           ${deadlineButton(item)}
+          ${noteButton(item)}
           ${rowActions(item.id)}
         </div>
       </div>
+      ${noteHtml(item, "item-note")}
       <div class="progress" aria-hidden="true"><div class="progress-bar" style="width:${pct}%"></div></div>
       ${ui.deadlineEditId === item.id ? renderDeadlineEditor(item) : ""}
       ${hasSteps ? `<ul class="steps">${item.steps.map(renderStep).join("")}</ul>` : ""}
@@ -636,6 +754,7 @@ function renderSummary(rec) {
         <h2>${fmtDate(rec.startedAt)}</h2>
         <p class="muted">${fmtTime(rec.startedAt)} to ${fmtTime(rec.endedAt)}, ${fmtMinutes(minutesBetween(rec.startedAt, rec.endedAt))} on the clock</p>
         <p style="margin-top:.6rem">${scoreMessage(rec.score)}</p>
+        ${rec.scoreParts ? `<p class="muted score-parts">${rec.scoreParts.plan} from your plan${rec.scoreParts.bonus ? `, plus ${rec.scoreParts.bonus} for hitting timer goals` : ""}</p>` : ""}
         <div class="stats">
           <div class="stat"><span class="stat-num">${planDone.length} of ${rec.plan.length}</span><span class="stat-label">planned steps done</span></div>
           <div class="stat"><span class="stat-num">${fmtHours(rec.plannedMinutes)}</span><span class="stat-label">estimated work planned</span></div>
@@ -649,17 +768,28 @@ function renderSummary(rec) {
       ${timeline.length ? `<ul class="rows">${timeline.map((t) => `
         <li>
           <span class="time">${t.completedAt ? fmtTime(t.completedAt) : ""}</span>
-          <span class="what">${esc(t.text)}${t.itemText !== t.text ? `<span class="sub">${esc(t.itemText)}</span>` : ""}</span>
+          <span class="what">${esc(t.text)}${t.itemText !== t.text ? `<span class="sub">${esc(t.itemText)}</span>` : ""}${t.comment ? `<span class="sub note-sub">${esc(t.comment)}</span>` : ""}</span>
           ${t.planned ? "" : `<span class="tag">Not in plan</span>`}
         </li>`).join("")}</ul>` : `<p class="empty-line">Nothing was checked off.</p>`}
     </section>
+
+    ${rec.timed && rec.timed.length ? `
+    <section class="section">
+      <h2>Timer goals: ${rec.timed.filter((t) => t.met).length} of ${rec.timed.length} met</h2>
+      <ul class="rows">${rec.timed.map((t) => `
+        <li>
+          <span class="what">${esc(t.text)}${t.itemText !== t.text ? `<span class="sub">${esc(t.itemText)}</span>` : ""}</span>
+          <span class="tag">${t.elapsedMs >= t.goalMinutes * 60000 ? "Goal met" : t.completed ? "Finished early" : "Short of goal"}</span>
+          <span class="right">${fmtClock(t.elapsedMs)} of ${fmtClock(t.goalMinutes * 60000)}</span>
+        </li>`).join("")}</ul>
+    </section>` : ""}
 
     ${planMissed.length ? `
     <section class="section">
       <h2>Planned but not finished</h2>
       <ul class="rows">${planMissed.map((p) => `
         <li>
-          <span class="what">${esc(p.text)}${p.itemText !== p.text ? `<span class="sub">${esc(p.itemText)}</span>` : ""}</span>
+          <span class="what">${esc(p.text)}${p.itemText !== p.text ? `<span class="sub">${esc(p.itemText)}</span>` : ""}${p.comment ? `<span class="sub note-sub">${esc(p.comment)}</span>` : ""}</span>
           <span class="right">${p.estimateMinutes ? fmtMinutes(p.estimateMinutes) : ""}</span>
         </li>`).join("")}</ul>
     </section>` : ""}
@@ -683,30 +813,130 @@ function renderSummary(rec) {
           <h3>${esc(itemText)}</h3>${list[0].dueText ? `<p class="muted due-note">${esc(list[0].dueText)}</p>` : ""}
           <ul class="rows">${list.map((r) => `
             <li>
-              <span class="what">${esc(r.text)}</span>
+              <span class="what">${esc(r.text)}${r.comment ? `<span class="sub note-sub">${esc(r.comment)}</span>` : ""}</span>
               <span class="right">${r.estimateMinutes ? fmtMinutes(r.estimateMinutes) : ""}</span>
             </li>`).join("")}</ul>
         </div>`).join("") : `<p class="empty-line">Everything is done. Nothing left.</p>`}
     </section>`;
 }
 
+/* ---------------------------------------------------------------------
+   History calendar
+   --------------------------------------------------------------------- */
+const WEEK_STARTS_ON = 0; // 0 = Sunday first, 1 = Monday first
+
+// Local calendar date of a timestamp, like "2026-12-22"
+function dateKey(iso) {
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function historyForDate(key) {
+  return state.history.filter((rec) => dateKey(rec.startedAt) === key);
+}
+
+function shiftCalendar(delta) {
+  const now = new Date();
+  const base = ui.historyMonth || { year: now.getFullYear(), month: now.getMonth() };
+  const index = base.year * 12 + base.month + delta;
+  ui.historyMonth = { year: Math.floor(index / 12), month: index % 12 };
+  ui.historyDate = null;
+  render();
+}
+
+function historyRowHtml(rec) {
+  const done = rec.plan.filter((p) => p.done).length;
+  return `
+    <li>
+      <button class="history-btn" data-action="open-summary" data-id="${rec.id}">
+        ${ringHtml(rec.score)}
+        <div class="info">
+          <strong>${fmtDate(rec.startedAt)}</strong>
+          <span>${done} of ${rec.plan.length} planned steps, ${fmtTime(rec.startedAt)} to ${fmtTime(rec.endedAt)}</span>
+        </div>
+      </button>
+    </li>`;
+}
+
 function renderHistory() {
   if (!state.history.length) {
     return `<div class="empty"><h2>No finished days yet</h2><p>Your summaries and scores show up here after you press End Day.</p></div>`;
   }
-  return `<ul class="history-list">${state.history.map((rec) => {
-    const done = rec.plan.filter((p) => p.done).length;
-    return `
-      <li>
-        <button class="history-btn" data-action="open-summary" data-id="${rec.id}">
-          ${ringHtml(rec.score)}
-          <div class="info">
-            <strong>${fmtDate(rec.startedAt)}</strong>
-            <span>${done} of ${rec.plan.length} planned steps, ${fmtMinutes(minutesBetween(rec.startedAt, rec.endedAt))} on the clock</span>
-          </div>
-        </button>
-      </li>`;
-  }).join("")}</ul>`;
+
+  const now = new Date();
+  const m = ui.historyMonth || { year: now.getFullYear(), month: now.getMonth() };
+  const monthIndex = m.year * 12 + m.month;
+  const currentIndex = now.getFullYear() * 12 + now.getMonth();
+  const first = new Date(state.history.reduce((min, r) => (r.startedAt < min ? r.startedAt : min), state.history[0].startedAt));
+  const earliestIndex = first.getFullYear() * 12 + first.getMonth();
+  const canPrev = monthIndex > Math.min(earliestIndex, currentIndex);
+  const canNext = monthIndex < currentIndex;
+
+  // Group finished days by calendar date (newest first within a date)
+  const byDate = {};
+  state.history.forEach((rec) => {
+    const key = dateKey(rec.startedAt);
+    (byDate[key] = byDate[key] || []).push(rec);
+  });
+
+  const prefix = `${m.year}-${pad2(m.month + 1)}-`;
+  const monthKeys = Object.keys(byDate).filter((k) => k.startsWith(prefix));
+  const scored = monthKeys.flatMap((k) => byDate[k]).filter((r) => typeof r.score === "number");
+  const average = scored.length ? Math.round(scored.reduce((sum, r) => sum + r.score, 0) / scored.length) : null;
+  const statsText = monthKeys.length
+    ? `${monthKeys.length} ${monthKeys.length === 1 ? "day" : "days"} tracked${average !== null ? `, average score ${average}` : ""}`
+    : "No finished days this month.";
+
+  const title = new Date(m.year, m.month, 1).toLocaleDateString([], { month: "long", year: "numeric" });
+  const daysInMonth = new Date(m.year, m.month + 1, 0).getDate();
+  const lead = (new Date(m.year, m.month, 1).getDay() - WEEK_STARTS_ON + 7) % 7;
+  const todayKey = dateKey(now.toISOString());
+
+  // 2023-01-01 was a Sunday, so it gives us the weekday names in order.
+  const weekdays = Array.from({ length: 7 }, (_, i) =>
+    new Date(2023, 0, 1 + ((i + WEEK_STARTS_ON) % 7)).toLocaleDateString([], { weekday: "short" }));
+
+  const cells = [];
+  for (let i = 0; i < lead; i++) cells.push(`<div class="cal-cell blank"></div>`);
+  for (let day = 1; day <= daysInMonth; day++) {
+    const key = `${prefix}${pad2(day)}`;
+    const recs = byDate[key];
+    const classes = `cal-cell${key === todayKey ? " today" : ""}${ui.historyDate === key ? " selected" : ""}`;
+    if (!recs) {
+      cells.push(`<div class="${classes}"><span class="cal-num">${day}</span></div>`);
+      continue;
+    }
+    const rec = recs[0];
+    const label = `${new Date(m.year, m.month, day).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" })}: ${typeof rec.score === "number" ? `score ${rec.score}` : "no score"}${recs.length > 1 ? `, ${recs.length} finished days` : ""}`;
+    cells.push(`
+      <button class="${classes} has-data" data-action="cal-day" data-date="${key}" aria-label="${esc(label)}">
+        <span class="cal-num">${day}</span>
+        ${ringHtml(rec.score)}
+        ${recs.length > 1 ? `<span class="cal-more">+${recs.length - 1}</span>` : ""}
+      </button>`);
+  }
+
+  const picked = ui.historyDate && ui.historyDate.startsWith(prefix) ? historyForDate(ui.historyDate) : [];
+
+  return `
+    <div class="cal-head">
+      <h2 class="cal-title">${title}</h2>
+      <div class="cal-nav">
+        <button class="btn small" data-action="cal-prev" ${canPrev ? "" : "disabled"} aria-label="Previous month">Previous</button>
+        <button class="btn small" data-action="cal-today">Today</button>
+        <button class="btn small" data-action="cal-next" ${canNext ? "" : "disabled"} aria-label="Next month">Next</button>
+      </div>
+    </div>
+    <p class="cal-stats">${statsText}</p>
+    <div class="cal-grid">
+      ${weekdays.map((w) => `<div class="cal-dow">${w}</div>`).join("")}
+      ${cells.join("")}
+    </div>
+    ${picked.length > 1 ? `
+    <section class="section cal-picked">
+      <h2>${fmtDate(picked[0].startedAt)}: ${picked.length} finished days</h2>
+      <ul class="history-list">${picked.map(historyRowHtml).join("")}</ul>
+    </section>` : ""}`;
 }
 
 /* ---------------------------------------------------------------------
@@ -1182,7 +1412,7 @@ function togglePause() {
   render();
 }
 
-function finishTimer(markDone) {
+function logTimerSession(markDone) {
   const t = state.timer;
   if (!t) return;
   state.sessions.unshift({
@@ -1194,6 +1424,7 @@ function finishTimer(markDone) {
     elapsedMs: timerElapsedMs(t),
     startedAt: t.startedAt,
     endedAt: nowISO(),
+    completed: !!markDone,
   });
   state.sessions = state.sessions.slice(0, 200);
   state.timer = null;
@@ -1201,6 +1432,11 @@ function finishTimer(markDone) {
     const found = findUnit(t.unitId);
     if (found) setUnitDone(found.unit, true);
   }
+}
+
+function finishTimer(markDone) {
+  if (!state.timer) return;
+  logTimerSession(markDone);
   saveState();
   render();
 }
@@ -1304,12 +1540,18 @@ function renderTimerSetup() {
     </section>`;
 }
 
+function timerNoteHtml(t) {
+  const found = findUnit(t.unitId);
+  return found && found.unit.comment ? `<div class="note timer-note">${esc(found.unit.comment)}</div>` : "";
+}
+
 function renderTimerRunning(t) {
   const paused = !t.runningSince;
   return `
     <section class="timer-card" data-timer-ui>
       <h2>${esc(t.text)}</h2>
       ${t.itemText !== t.text ? `<p class="muted">${esc(t.itemText)}</p>` : ""}
+      ${timerNoteHtml(t)}
       <div class="timer-clock" id="timer-clock">00:00</div>
       <div class="progress" aria-hidden="true"><div class="progress-bar" id="timer-bar"></div></div>
       <p class="muted" id="timer-goal-text"></p>
@@ -1349,6 +1591,10 @@ function renderTimer() {
    Main render
    --------------------------------------------------------------------- */
 function render() {
+  // Keep what you've typed in an open note if something else triggers a re-render.
+  const openNote = ui.noteEditId ? document.querySelector(`[data-note-input="${ui.noteEditId}"]`) : null;
+  if (openNote) ui.noteDraft = openNote.value;
+
   let html = "";
   switch (ui.view) {
     case "plan": html = renderPlan(); break;
@@ -1374,6 +1620,7 @@ function render() {
     if (el) {
       el.focus();
       if (el.select && el.dataset.editInput) el.select();
+      if (el.setSelectionRange && el.dataset.noteInput) el.setSelectionRange(el.value.length, el.value.length);
     }
     ui.focusSelector = null;
   }
@@ -1464,11 +1711,42 @@ document.addEventListener("click", (e) => {
       render();
       break;
     case "save-edit": saveEdit(id); break;
+    case "note-edit":
+      ui.noteEditId = id;
+      ui.noteDraft = null;
+      ui.focusSelector = `[data-note-input="${id}"]`;
+      render();
+      break;
+    case "save-note": saveNote(id); break;
+    case "cancel-note":
+      ui.noteEditId = null;
+      ui.noteDraft = null;
+      render();
+      break;
+    case "delete-note": deleteNote(id); break;
     case "cancel-edit":
       ui.editingId = null;
       render();
       break;
     case "delete": deleteById(id); break;
+    case "cal-prev": shiftCalendar(-1); break;
+    case "cal-next": shiftCalendar(1); break;
+    case "cal-today":
+      ui.historyMonth = null;
+      ui.historyDate = null;
+      render();
+      break;
+    case "cal-day": {
+      const recs = historyForDate(el.dataset.date);
+      if (recs.length === 1) {
+        ui.summaryId = recs[0].id;
+        ui.view = "summary";
+      } else {
+        ui.historyDate = el.dataset.date;
+      }
+      render();
+      break;
+    }
     case "open-summary":
       ui.summaryId = id;
       ui.view = "summary";
@@ -1572,7 +1850,19 @@ document.addEventListener("submit", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
-  const id = e.target.dataset ? e.target.dataset.editInput : null;
+  const data = e.target.dataset || {};
+  if (data.noteInput) {
+    if (e.key === "Escape") {
+      ui.noteEditId = null;
+      ui.noteDraft = null;
+      render();
+    } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      saveNote(data.noteInput);
+    }
+    return;
+  }
+  const id = data.editInput;
   if (!id) return;
   if (e.key === "Enter") {
     e.preventDefault();

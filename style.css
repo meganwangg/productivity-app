@@ -547,3 +547,84 @@ a.btn { display: inline-block; text-decoration: none; }
 }
 .alert-banner strong { display: block; }
 .alert-banner span { font-size: 0.88rem; color: var(--muted); }
+
+.score-parts { font-size: 0.9rem; margin-top: 0.2rem; }
+
+/* ---------- Notes ---------- */
+.note {
+  padding: 0.5rem 0.8rem;
+  background: var(--bg);
+  border-left: 3px solid var(--accent);
+  border-radius: 0 8px 8px 0;
+  font-size: 0.9rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.item-note { margin: 0.6rem 0 0 2rem; }
+.step-note { flex: 1 1 100%; min-width: 0; margin-left: 1.9rem; }
+.note-editor textarea {
+  width: 100%;
+  min-height: 4.5rem;
+  resize: vertical;
+  font: 400 0.95rem var(--font-body);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.5rem 0.7rem;
+}
+.note-actions { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.5rem; }
+.note-sub { white-space: pre-wrap; }
+.timer-note { max-width: 30rem; margin: 0.9rem auto 0; text-align: left; }
+
+@media (max-width: 520px) {
+  .item-note, .step-note { margin-left: 0; }
+}
+
+/* ---------- History calendar ---------- */
+.cal-head { display: flex; align-items: center; justify-content: space-between; gap: 0.8rem; flex-wrap: wrap; margin-bottom: 0.3rem; }
+.cal-title { font-size: 1.4rem; }
+.cal-nav { display: flex; gap: 0.4rem; }
+.cal-stats { color: var(--muted); font-size: 0.9rem; margin-bottom: 1rem; }
+
+.cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.cal-dow { text-align: center; font-size: 0.78rem; color: var(--muted); padding: 0.3rem 0; }
+
+.cal-cell {
+  position: relative;
+  min-height: 4.6rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0.3rem 0.2rem;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font: inherit;
+  color: inherit;
+}
+.cal-cell.blank { border-color: transparent; }
+.cal-cell.has-data { background: var(--surface); cursor: pointer; }
+.cal-cell.has-data:hover,
+.cal-cell.selected { border-color: var(--accent); }
+.cal-cell.today { border-color: var(--accent); border-width: 2px; }
+.cal-num { align-self: flex-start; padding-left: 0.2rem; font-size: 0.8rem; color: var(--muted); }
+.cal-cell.today .cal-num { color: var(--accent); font-weight: 700; }
+.cal-cell .ring { --size: 38px; }
+.cal-more {
+  position: absolute;
+  top: 0.25rem;
+  right: 0.3rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+.cal-picked { margin-top: 1.5rem; }
+
+@media (max-width: 520px) {
+  .cal-grid { gap: 3px; }
+  .cal-cell { min-height: 3.7rem; padding: 0.2rem 0.1rem; border-radius: 8px; }
+  .cal-cell .ring { --size: 30px; }
+  .cal-num { font-size: 0.72rem; }
+}
