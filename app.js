@@ -33,6 +33,10 @@ function defaultState() {
     items: [],        // [{ id, text, done, completedAt, estimateMinutes, steps: [...] }]
     currentDay: null, // { id, startedAt, plannedIds: [] } while a day is running
     history: [],      // finished day summaries, newest first
+    timer: null,      // running stopwatch: { unitId, text, itemText, goalMinutes, startedAt, accumulatedMs, runningSince, warned }
+    sessions: [],     // finished timer sessions, newest first
+    settings: { sort: "deadline" }, // "deadline" or "added"
+    alerts: [],       // reminder banners waiting to be dismissed
   };
 }
 
@@ -40,7 +44,15 @@ function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return defaultState();
-    return { ...defaultState(), ...JSON.parse(raw) };
+    const loaded = { ...defaultState(), ...JSON.parse(raw) };
+    loaded.settings = { ...defaultState().settings, ...(loaded.settings || {}) };
+    // Older saves don't have deadline fields yet.
+    loaded.items.forEach((item) => {
+      if (item.deadlineDate === undefined) item.deadlineDate = null;
+      if (item.deadlineTime === undefined) item.deadlineTime = null;
+      if (!Array.isArray(item.reminders)) item.reminders = [];
+    });
+    return loaded;
   } catch (err) {
     console.error("Could not load saved data:", err);
     return defaultState();
@@ -63,6 +75,8 @@ const ui = {
   planSelection: new Set(),
   summaryId: null,
   focusSelector: null,     // element to focus after the next render
+  timerPreselect: null,    // task to preselect on the Timer tab
+  deadlineEditId: null,    // item whose deadline editor is open
 };
 
 /* ---------------------------------------------------------------------
@@ -125,7 +139,7 @@ function minutesBetween(startISO, endISO) {
    --------------------------------------------------------------------- */
 function getUnits() {
   const units = [];
-  for (const item of state.items) {
+  for (const item of sortedItems()) {
     if (item.steps.length) {
       item.steps.forEach((step) => units.push({ unit: step, item }));
     } else {
@@ -178,6 +192,7 @@ function snapUnit({ unit, item }) {
     estimateMinutes: unit.estimateMinutes || 0,
     done: !!unit.done,
     completedAt: unit.completedAt || null,
+    dueText: dueText(item),
   };
 }
 
@@ -190,15 +205,20 @@ function setUnitDone(unit, done) {
 /* ---------------------------------------------------------------------
    Actions that change data
    --------------------------------------------------------------------- */
-function addItem(text) {
-  state.items.push({
+function addItem(text, deadlineDate = "", deadlineTime = "") {
+  const item = {
     id: uid("item"),
     text,
     done: false,
     completedAt: null,
     estimateMinutes: null,
     steps: [],
-  });
+    deadlineDate: deadlineDate || null,
+    deadlineTime: deadlineDate && deadlineTime ? deadlineTime : null,
+    reminders: [],
+  };
+  if (item.deadlineDate) item.reminders.push(newReminder(item, defaultReminderMinutes(item)));
+  state.items.push(item);
   saveState();
 }
 
@@ -321,7 +341,7 @@ function buildSummary(day, endedAt) {
 
   const remaining = units.filter((u) => !u.unit.done).map(snapUnit);
 
-  const progress = state.items.map((item) => {
+  const progress = sortedItems().map((item) => {
     const total = item.steps.length || 1;
     const done = item.steps.length ? item.steps.filter((s) => s.done).length : item.done ? 1 : 0;
     return { text: item.text, done, total };
@@ -452,6 +472,7 @@ function renderStep(step) {
       </div>
       <div class="step-actions">
         ${estInput(step)}
+        ${timerButton(step.id, step.done)}
         ${planButton(step.id, step.done)}
         ${rowActions(step.id)}
       </div>
@@ -474,17 +495,21 @@ function renderItem(item) {
           ${editing ? editField(item.id, item.text) : `<h3>${esc(item.text)}</h3>`}
           <div class="meta">
             <span>${hasSteps ? `${doneCount} of ${item.steps.length} steps` : "No steps yet"}</span>
+            <span class="due-wrap" data-due-wrap="${item.id}">${dueMetaHtml(item)}</span>
             ${hasSteps ? `<span data-item-est="${item.id}">${itemEstimateLabel(item)}</span>` : ""}
             ${stamp ? `<span class="stamp">Finished ${fmtStamp(stamp)}</span>` : ""}
           </div>
         </div>
         <div class="head-actions">
           ${hasSteps ? "" : estInput(item)}
+          ${hasSteps ? "" : timerButton(item.id, done)}
           ${hasSteps ? "" : planButton(item.id, done)}
+          ${deadlineButton(item)}
           ${rowActions(item.id)}
         </div>
       </div>
       <div class="progress" aria-hidden="true"><div class="progress-bar" style="width:${pct}%"></div></div>
+      ${ui.deadlineEditId === item.id ? renderDeadlineEditor(item) : ""}
       ${hasSteps ? `<ul class="steps">${item.steps.map(renderStep).join("")}</ul>` : ""}
       <form class="add-step" data-form="add-step" data-id="${item.id}">
         <input type="text" maxlength="200" placeholder="Add a step" data-step-input="${item.id}" autocomplete="off" aria-label="New step">
@@ -498,10 +523,15 @@ function renderWork() {
     ${renderDayBar()}
     <form class="add-item" data-form="add-item">
       <input type="text" id="new-item" maxlength="200" placeholder="Add a piece of work, like “Write project proposal”" autocomplete="off" aria-label="New work item">
-      <button class="btn primary" type="submit">Add work</button>
+      <div class="add-item-row">
+        <label class="mini">Deadline date (optional)<input type="date" id="new-date"></label>
+        <label class="mini">Time (optional)<input type="time" id="new-time"></label>
+        <button class="btn primary" type="submit">Add work</button>
+      </div>
     </form>
+    ${state.items.length > 1 ? sortControlHtml() : ""}
     ${state.items.length
-      ? state.items.map(renderItem).join("")
+      ? sortedItems().map(renderItem).join("")
       : `<div class="empty"><h2>No work yet</h2><p>Add your first piece of work above, then break it into steps.</p></div>`}`;
 }
 
@@ -515,6 +545,7 @@ function renderPlanRow(u) {
       <label class="pick">
         <input type="checkbox" data-change="plan-select" data-id="${id}" ${ui.planSelection.has(id) ? "checked" : ""}>
         <span>${esc(u.unit.text)}</span>
+        ${u.item.steps.length ? "" : dueChipHtml(u.item)}
       </label>
       ${estInput(u.unit)}
     </li>`;
@@ -531,7 +562,7 @@ function renderPlan() {
       </div>`;
   }
 
-  const groups = state.items
+  const groups = sortedItems()
     .map((item) => ({ item, units: units.filter((u) => u.item.id === item.id) }))
     .filter((g) => g.units.length);
 
@@ -546,7 +577,7 @@ function renderPlan() {
     </div>
     ${groups.map((g) => `
       <section class="plan-group">
-        ${g.item.steps.length ? `<h3>${esc(g.item.text)}</h3>` : ""}
+        ${g.item.steps.length ? `<div class="plan-head"><h3>${esc(g.item.text)}</h3>${dueChipHtml(g.item)}</div>` : ""}
         <ul class="plan-list">${g.units.map(renderPlanRow).join("")}</ul>
       </section>`).join("")}
     <div class="plan-footer">
@@ -649,7 +680,7 @@ function renderSummary(rec) {
       <h2>What's left${leftMinutes ? `: about ${fmtHours(leftMinutes)} estimated` : ""}</h2>
       ${rec.remaining.length ? Object.entries(leftGroups).map(([itemText, list]) => `
         <div class="left-group">
-          <h3>${esc(itemText)}</h3>
+          <h3>${esc(itemText)}</h3>${list[0].dueText ? `<p class="muted due-note">${esc(list[0].dueText)}</p>` : ""}
           <ul class="rows">${list.map((r) => `
             <li>
               <span class="what">${esc(r.text)}</span>
@@ -679,24 +710,664 @@ function renderHistory() {
 }
 
 /* ---------------------------------------------------------------------
+   Deadlines, reminders, and sorting
+
+   - A deadline is a date, with an optional time.
+   - Without a time it counts as "all day": it is due at the end of that
+     day, and reminders are measured from 9:00 AM that day.
+   - Each reminder is "N minutes before" the deadline. Like Google
+     Calendar, you can add several per item.
+   - Reminders only fire while this page is open (a tab in the
+     background is fine). Use "Add to Google Calendar" for alerts
+     that work when the app is closed.
+   --------------------------------------------------------------------- */
+function dueMoment(item) {
+  if (!item.deadlineDate) return null;
+  const [y, m, d] = item.deadlineDate.split("-").map(Number);
+  if (item.deadlineTime) {
+    const [hh, mm] = item.deadlineTime.split(":").map(Number);
+    return new Date(y, m - 1, d, hh, mm);
+  }
+  return new Date(y, m - 1, d, 23, 59);
+}
+
+function reminderBase(item) {
+  const [y, m, d] = item.deadlineDate.split("-").map(Number);
+  if (item.deadlineTime) {
+    const [hh, mm] = item.deadlineTime.split(":").map(Number);
+    return new Date(y, m - 1, d, hh, mm);
+  }
+  return new Date(y, m - 1, d, 9, 0);
+}
+
+function reminderMoment(item, reminder) {
+  return new Date(reminderBase(item).getTime() - reminder.minutesBefore * 60000);
+}
+
+function defaultReminderMinutes(item) {
+  return item.deadlineTime ? 60 : 1440;
+}
+
+// A reminder whose time has already passed is marked sent, so it never fires late.
+function newReminder(item, minutesBefore) {
+  const reminder = { id: uid("rem"), minutesBefore, fired: false };
+  reminder.fired = reminderMoment(item, reminder).getTime() <= Date.now();
+  return reminder;
+}
+
+function rearmReminders(item) {
+  (item.reminders || []).forEach((r) => {
+    r.fired = reminderMoment(item, r).getTime() <= Date.now();
+  });
+}
+
+function dayDiff(date) {
+  const a = new Date();
+  a.setHours(0, 0, 0, 0);
+  const b = new Date(date);
+  b.setHours(0, 0, 0, 0);
+  return Math.round((b - a) / 86400000);
+}
+
+function dueText(item) {
+  const due = dueMoment(item);
+  if (!due) return "";
+  return `Due ${fmtDate(due)}${item.deadlineTime ? ", " + fmtTime(due) : ""}`;
+}
+
+function deadlineStatus(item) {
+  const due = dueMoment(item);
+  if (!due || itemDone(item)) return null;
+  const diff = dayDiff(due);
+  if (due.getTime() < Date.now()) {
+    if (diff === 0) return { text: "Overdue", level: "over" };
+    const n = -diff;
+    return { text: `Overdue by ${n} day${n === 1 ? "" : "s"}`, level: "over" };
+  }
+  if (diff === 0) return { text: "Today", level: "soon" };
+  if (diff === 1) return { text: "Tomorrow", level: "soon" };
+  return { text: `In ${diff} days`, level: diff <= 3 ? "soon" : "later" };
+}
+
+function dueMetaHtml(item) {
+  if (!item.deadlineDate) return "";
+  const status = deadlineStatus(item);
+  return `<span class="due-date">${esc(dueText(item))}</span>${status ? `<span class="due-chip ${status.level}">${status.text}</span>` : ""}`;
+}
+
+function dueChipHtml(item) {
+  return item.deadlineDate ? `<span class="due-wrap">${dueMetaHtml(item)}</span>` : "";
+}
+
+/* ----- Sorting (view only: your saved order never changes) ----- */
+function sortedItems() {
+  if (state.settings.sort !== "deadline") return state.items;
+  return state.items
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => {
+      const aDone = itemDone(a.item);
+      const bDone = itemDone(b.item);
+      if (aDone !== bDone) return aDone ? 1 : -1;            // finished work sinks to the bottom
+      const aDue = dueMoment(a.item);
+      const bDue = dueMoment(b.item);
+      if (aDue && bDue && aDue.getTime() !== bDue.getTime()) return aDue - bDue;
+      if (aDue && !bDue) return -1;                          // no deadline goes after deadlines
+      if (!aDue && bDue) return 1;
+      return a.index - b.index;
+    })
+    .map((x) => x.item);
+}
+
+function sortControlHtml() {
+  const mode = state.settings.sort;
+  return `
+    <div class="list-tools">
+      <label>Sort by
+        <select id="sort-mode" data-change="sort-mode">
+          <option value="deadline" ${mode === "deadline" ? "selected" : ""}>Deadline, soonest first</option>
+          <option value="added" ${mode === "added" ? "selected" : ""}>Order added</option>
+        </select>
+      </label>
+    </div>`;
+}
+
+/* ----- Reminder wording ----- */
+function reminderLabel(minutes, item) {
+  const hasTime = !!item.deadlineTime;
+  let text;
+  if (minutes === 0) {
+    text = hasTime ? "At time of deadline" : "On the day";
+  } else {
+    const [size, name] = minutes % 10080 === 0 ? [10080, "week"]
+      : minutes % 1440 === 0 ? [1440, "day"]
+      : minutes % 60 === 0 ? [60, "hour"]
+      : [1, "minute"];
+    const n = minutes / size;
+    text = `${n} ${name}${n === 1 ? "" : "s"} before`;
+  }
+  return hasTime ? text : `${text} at 9:00 AM`;
+}
+
+function reminderTimeText(item, reminder) {
+  const when = reminderMoment(item, reminder);
+  return `${fmtDate(when)}, ${fmtTime(when)}${reminder.fired ? ", passed" : ""}`;
+}
+
+function presetOptionsHtml(item) {
+  const presets = item.deadlineTime ? [0, 10, 30, 60, 120, 1440, 2880, 10080] : [0, 1440, 2880, 10080];
+  return presets.map((m) => `<option value="${m}">${esc(reminderLabel(m, item))}</option>`).join("")
+    + `<option value="custom">Custom…</option>`;
+}
+
+/* ----- Deadline editor (opens inside the item card) ----- */
+function deadlineButton(item) {
+  if (ui.deadlineEditId === item.id) return "";
+  return `<button class="link-btn" data-action="deadline-edit" data-id="${item.id}">${item.deadlineDate ? "Deadline" : "Set deadline"}</button>`;
+}
+
+function googleCalendarUrl(item) {
+  const [y, m, d] = item.deadlineDate.split("-").map(Number);
+  const day = (dt) => `${dt.getFullYear()}${pad2(dt.getMonth() + 1)}${pad2(dt.getDate())}`;
+  let dates;
+  if (item.deadlineTime) {
+    const [hh, mm] = item.deadlineTime.split(":").map(Number);
+    const start = new Date(y, m - 1, d, hh, mm);
+    const end = new Date(start.getTime() + 30 * 60000);
+    const stamp = (dt) => `${day(dt)}T${pad2(dt.getHours())}${pad2(dt.getMinutes())}00`;
+    dates = `${stamp(start)}/${stamp(end)}`;
+  } else {
+    dates = `${day(new Date(y, m - 1, d))}/${day(new Date(y, m - 1, d + 1))}`;
+  }
+  const params = new URLSearchParams({
+    action: "TEMPLATE",
+    text: `Due: ${item.text}`,
+    dates,
+    details: "Deadline from Work Tracker",
+  });
+  return `https://calendar.google.com/calendar/render?${params.toString()}`;
+}
+
+function renderDeadlineEditor(item) {
+  const id = item.id;
+  const reminders = item.reminders || [];
+  const hasDate = !!item.deadlineDate;
+  return `
+    <div class="deadline-editor">
+      <div class="dl-row">
+        <label class="mini">Deadline date<input type="date" value="${item.deadlineDate || ""}" data-change="deadline-date" data-id="${id}"></label>
+        <label class="mini">Time (optional)<input type="time" value="${item.deadlineTime || ""}" data-change="deadline-time" data-id="${id}" ${hasDate ? "" : "disabled"}></label>
+      </div>
+      ${hasDate ? `
+      <div class="reminders">
+        <p class="dl-title">Reminders</p>
+        ${reminders.length ? `<ul class="rem-list">${reminders.map((r) => `
+          <li>
+            <span>${esc(reminderLabel(r.minutesBefore, item))}</span>
+            <span class="muted" data-rem-time="${r.id}">${esc(reminderTimeText(item, r))}</span>
+            <button class="link-btn danger" data-action="remove-reminder" data-id="${id}" data-rem="${r.id}">Remove</button>
+          </li>`).join("")}</ul>` : `<p class="muted">No reminders yet.</p>`}
+        <div class="rem-add">
+          <select id="rem-select-${id}" data-change="rem-select" data-id="${id}" aria-label="Reminder time">${presetOptionsHtml(item)}</select>
+          <span class="rem-custom hidden" id="rem-custom-${id}">
+            <input type="number" id="rem-n-${id}" min="1" step="1" value="15" aria-label="Custom reminder amount">
+            <select id="rem-unit-${id}" aria-label="Custom reminder unit">
+              <option value="1">minutes</option>
+              <option value="60">hours</option>
+              <option value="1440">days</option>
+            </select>
+            <span class="muted">before</span>
+          </span>
+          <button class="btn small" data-action="add-reminder" data-id="${id}">Add reminder</button>
+        </div>
+      </div>` : `<p class="muted">Pick a date to add reminders.</p>`}
+      <div class="dl-actions">
+        <button class="btn small primary" data-action="deadline-close">Done</button>
+        ${hasDate ? `<a class="btn small" href="${esc(googleCalendarUrl(item))}" target="_blank" rel="noopener">Add to Google Calendar</a>
+        <button class="btn small" data-action="deadline-clear" data-id="${id}">Clear deadline</button>` : ""}
+      </div>
+    </div>`;
+}
+
+/* ----- Deadline actions ----- */
+function clearDeadline(id) {
+  const item = findItem(id);
+  if (!item) return;
+  item.deadlineDate = null;
+  item.deadlineTime = null;
+  item.reminders = [];
+  saveState();
+  render();
+}
+
+function addReminderFromUi(itemId) {
+  const item = findItem(itemId);
+  const select = $(`#rem-select-${itemId}`);
+  if (!item || !item.deadlineDate || !select) return;
+
+  let minutes;
+  if (select.value === "custom") {
+    const n = parseInt($(`#rem-n-${itemId}`).value, 10);
+    const unit = parseInt($(`#rem-unit-${itemId}`).value, 10);
+    if (!(n > 0)) return;
+    minutes = n * unit;
+  } else {
+    minutes = parseInt(select.value, 10);
+  }
+  if (!Number.isFinite(minutes) || minutes < 0) return;
+
+  item.reminders = item.reminders || [];
+  if (!item.reminders.some((r) => r.minutesBefore === minutes)) {
+    item.reminders.push(newReminder(item, minutes));
+    item.reminders.sort((a, b) => b.minutesBefore - a.minutesBefore); // earliest first
+  }
+  requestNotifyPermission();
+  saveState();
+  render();
+}
+
+function removeReminder(itemId, reminderId) {
+  const item = findItem(itemId);
+  if (!item) return;
+  item.reminders = (item.reminders || []).filter((r) => r.id !== reminderId);
+  saveState();
+  render();
+}
+
+// Updates text in place (no full re-render) while a date or time is being typed.
+function updateDeadlineDerived(itemId) {
+  const item = findItem(itemId);
+  if (!item) return;
+  const wrap = document.querySelector(`[data-due-wrap="${itemId}"]`);
+  if (wrap) wrap.innerHTML = dueMetaHtml(item);
+  (item.reminders || []).forEach((r) => {
+    const el = document.querySelector(`[data-rem-time="${r.id}"]`);
+    if (el) el.textContent = reminderTimeText(item, r);
+  });
+  const select = $(`#rem-select-${itemId}`);
+  if (select) {
+    const current = select.value;
+    select.innerHTML = presetOptionsHtml(item);
+    if ([...select.options].some((o) => o.value === current)) select.value = current;
+  }
+}
+
+function refreshDueLabels() {
+  state.items.forEach((item) => {
+    const wrap = document.querySelector(`[data-due-wrap="${item.id}"]`);
+    if (wrap) wrap.innerHTML = dueMetaHtml(item);
+  });
+}
+
+/* ----- Firing reminders ----- */
+function requestNotifyPermission() {
+  try {
+    if (typeof Notification !== "undefined" && Notification.permission === "default") {
+      Notification.requestPermission();
+    }
+  } catch (err) { /* not supported */ }
+}
+
+function checkReminders() {
+  const now = Date.now();
+  const due = [];
+  state.items.forEach((item) => {
+    if (!item.deadlineDate || itemDone(item)) return;
+    (item.reminders || []).forEach((r) => {
+      if (!r.fired && reminderMoment(item, r).getTime() <= now) {
+        r.fired = true;
+        due.push({ item, reminder: r });
+      }
+    });
+  });
+  if (!due.length) return;
+
+  saveState();
+  due.forEach(({ item, reminder }) => {
+    const title = `Reminder: ${item.text}`;
+    const body = `${dueText(item)} (${reminderLabel(reminder.minutesBefore, item).toLowerCase()})`;
+    state.alerts.unshift({ id: uid("alert"), title, body });
+    try {
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        new Notification(title, { body });
+      }
+    } catch (err) {
+      console.error("Could not show notification:", err);
+    }
+  });
+  state.alerts = state.alerts.slice(0, 20);
+  saveState();
+  playBeeps();
+  renderAlerts();
+}
+
+function renderAlerts() {
+  const el = $("#alerts");
+  if (!el) return;
+  el.innerHTML = state.alerts.map((a) => `
+    <div class="alert-banner" role="alert">
+      <div><strong>${esc(a.title)}</strong><span>${esc(a.body)}</span></div>
+      <button class="link-btn" data-action="dismiss-alert" data-id="${a.id}">Dismiss</button>
+    </div>`).join("");
+}
+
+/* ---------------------------------------------------------------------
+   Timer: pick a task, set a goal, a stopwatch counts up.
+   At the goal time it warns you, but it keeps running.
+   Elapsed time is calculated from timestamps, so it stays correct
+   if the tab is in the background or the page is refreshed.
+   --------------------------------------------------------------------- */
+const BASE_TITLE = "Work Tracker";
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+// 754000 ms -> "12:34", 3754000 ms -> "1:02:34"
+function fmtClock(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  return h ? `${h}:${pad2(m)}:${pad2(sec)}` : `${pad2(m)}:${pad2(sec)}`;
+}
+
+function timerElapsedMs(t) {
+  return t.accumulatedMs + (t.runningSince ? Date.now() - new Date(t.runningSince).getTime() : 0);
+}
+
+/* ----- Sound (browsers only allow audio after a click, so we prepare it on clicks) ----- */
+let audioCtx = null;
+
+function ensureAudio() {
+  try {
+    if (!audioCtx) {
+      const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    }
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+  } catch (err) {
+    console.error("Audio not available:", err);
+  }
+}
+
+function playBeeps() {
+  ensureAudio();
+  if (!audioCtx) return;
+  try {
+    const start = audioCtx.currentTime;
+    [0, 0.35, 0.7].forEach((offset) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.0001, start + offset);
+      gain.gain.exponentialRampToValueAtTime(0.25, start + offset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + 0.25);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(start + offset);
+      osc.stop(start + offset + 0.3);
+    });
+  } catch (err) {
+    console.error("Could not play sound:", err);
+  }
+}
+
+/* ----- The warning: sound, vibration, system notification (the banner is in updateTimerDisplay) ----- */
+function fireGoalWarning(t) {
+  playBeeps();
+  try {
+    if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+  } catch (err) { /* not supported */ }
+  try {
+    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+      new Notification("Goal time is up", {
+        body: `${t.text}: you reached ${t.goalMinutes} min. The timer is still running.`,
+      });
+    }
+  } catch (err) {
+    console.error("Could not show notification:", err);
+  }
+}
+
+/* ----- Timer actions ----- */
+function startTimer() {
+  const select = $("#timer-task");
+  const goalInput = $("#timer-goal");
+  const error = $("#timer-error");
+  const found = select ? findUnit(select.value) : null;
+  const goal = parseInt(goalInput ? goalInput.value : "", 10);
+
+  if (!found) {
+    if (error) error.textContent = "Pick a task to time.";
+    return;
+  }
+  if (!Number.isFinite(goal) || goal < 1) {
+    if (error) error.textContent = "Enter a goal time of at least 1 minute.";
+    return;
+  }
+
+  state.timer = {
+    unitId: found.unit.id,
+    text: found.unit.text,
+    itemText: found.item.text,
+    goalMinutes: Math.min(goal, 1440),
+    startedAt: nowISO(),
+    accumulatedMs: 0,
+    runningSince: nowISO(),
+    warned: false,
+  };
+
+  ensureAudio();
+  try {
+    if (typeof Notification !== "undefined" && Notification.permission === "default") {
+      Notification.requestPermission();
+    }
+  } catch (err) { /* not supported */ }
+
+  saveState();
+  render();
+}
+
+function togglePause() {
+  const t = state.timer;
+  if (!t) return;
+  if (t.runningSince) {
+    t.accumulatedMs = timerElapsedMs(t);
+    t.runningSince = null;
+  } else {
+    t.runningSince = nowISO();
+  }
+  saveState();
+  render();
+}
+
+function finishTimer(markDone) {
+  const t = state.timer;
+  if (!t) return;
+  state.sessions.unshift({
+    id: uid("sess"),
+    unitId: t.unitId,
+    text: t.text,
+    itemText: t.itemText,
+    goalMinutes: t.goalMinutes,
+    elapsedMs: timerElapsedMs(t),
+    startedAt: t.startedAt,
+    endedAt: nowISO(),
+  });
+  state.sessions = state.sessions.slice(0, 200);
+  state.timer = null;
+  if (markDone) {
+    const found = findUnit(t.unitId);
+    if (found) setUnitDone(found.unit, true);
+  }
+  saveState();
+  render();
+}
+
+// Runs every second. Only touches a few text nodes, never the whole page.
+function timerTick() {
+  const t = state.timer;
+  if (!t) return;
+  if (!t.warned && timerElapsedMs(t) >= t.goalMinutes * 60000) {
+    t.warned = true;
+    saveState();
+    fireGoalWarning(t);
+  }
+  updateTimerDisplay();
+}
+
+function setText(selector, text) {
+  const el = $(selector);
+  if (el) el.textContent = text;
+}
+
+function updateTimerDisplay() {
+  const t = state.timer;
+  if (!t) {
+    if (document.title !== BASE_TITLE) document.title = BASE_TITLE;
+    return;
+  }
+  const elapsed = timerElapsedMs(t);
+  const goalMs = t.goalMinutes * 60000;
+  const over = elapsed >= goalMs;
+  const clock = fmtClock(elapsed);
+
+  setText("#timer-clock", clock);
+  setText("#strip-clock", clock);
+  setText("#timer-goal-text", over ? `Goal was ${fmtClock(goalMs)}` : `Goal ${fmtClock(goalMs)}, ${fmtClock(goalMs - elapsed)} left`);
+  setText("#timer-alert", over ? `Goal time is up. You are ${fmtClock(elapsed - goalMs)} over, and the timer is still running.` : "");
+
+  const bar = $("#timer-bar");
+  if (bar) bar.style.width = `${Math.min(100, (elapsed / goalMs) * 100)}%`;
+
+  document.querySelectorAll("[data-timer-ui]").forEach((el) => el.classList.toggle("over", over));
+
+  const title = over ? `Time's up: ${t.text}` : BASE_TITLE;
+  if (document.title !== title) document.title = title;
+}
+
+/* ----- Timer rendering ----- */
+function timerButton(id, done) {
+  if (done || state.timer) return "";
+  return `<button class="link-btn" data-action="timer-for" data-id="${id}" title="Start a timer for this">Time it</button>`;
+}
+
+function renderTimerStrip() {
+  const el = $("#timer-strip");
+  if (!el) return;
+  const t = state.timer;
+  if (!t || ui.view === "timer") {
+    el.innerHTML = "";
+    return;
+  }
+  el.innerHTML = `
+    <button class="timer-strip" data-action="nav" data-view="timer" data-timer-ui>
+      <span class="strip-task">${esc(t.text)}</span>
+      <span class="strip-clock" id="strip-clock">00:00</span>
+    </button>`;
+}
+
+function renderTimerSetup() {
+  const units = getUnits().filter((u) => !u.unit.done);
+  if (!units.length) {
+    return `
+      <div class="empty">
+        <h2>No task to time</h2>
+        <p>Add some work or steps first, then come back to start a timer.</p>
+        <button class="btn" data-action="nav" data-view="work">Go to work</button>
+      </div>`;
+  }
+  const selectedId = units.some((u) => u.unit.id === ui.timerPreselect) ? ui.timerPreselect : units[0].unit.id;
+  const selected = units.find((u) => u.unit.id === selectedId);
+  const defaultGoal = selected.unit.estimateMinutes || 25;
+
+  return `
+    <section class="timer-setup">
+      <h2>Focus timer</h2>
+      <p class="muted">Pick a task and a goal time. The stopwatch counts up and warns you at the goal, but keeps running until you stop it.</p>
+      <div class="field">
+        <label for="timer-task">Task</label>
+        <select id="timer-task" data-change="timer-task">
+          ${units.map((u) => `<option value="${u.unit.id}" ${u.unit.id === selectedId ? "selected" : ""}>${esc(u.item.steps.length ? `${u.item.text}: ${u.unit.text}` : u.unit.text)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="field">
+        <label for="timer-goal">Goal time (minutes)</label>
+        <div class="goal-row">
+          <input type="number" id="timer-goal" min="1" max="1440" step="1" inputmode="numeric" value="${defaultGoal}">
+          ${[15, 25, 45, 60].map((m) => `<button type="button" class="chip" data-action="goal-chip" data-min="${m}">${m}</button>`).join("")}
+        </div>
+      </div>
+      <p class="form-error" id="timer-error" role="alert"></p>
+      <button class="btn primary" data-action="timer-start">Start timer</button>
+    </section>`;
+}
+
+function renderTimerRunning(t) {
+  const paused = !t.runningSince;
+  return `
+    <section class="timer-card" data-timer-ui>
+      <h2>${esc(t.text)}</h2>
+      ${t.itemText !== t.text ? `<p class="muted">${esc(t.itemText)}</p>` : ""}
+      <div class="timer-clock" id="timer-clock">00:00</div>
+      <div class="progress" aria-hidden="true"><div class="progress-bar" id="timer-bar"></div></div>
+      <p class="muted" id="timer-goal-text"></p>
+      <p class="timer-alert" id="timer-alert" role="alert"></p>
+      ${paused ? `<p class="muted">Paused</p>` : ""}
+      <div class="timer-actions">
+        <button class="btn" data-action="timer-pause">${paused ? "Resume" : "Pause"}</button>
+        <button class="btn dark" data-action="timer-stop">Stop</button>
+        <button class="btn primary" data-action="timer-stop-done">Stop and check off</button>
+      </div>
+    </section>`;
+}
+
+function renderSessions() {
+  const today = new Date().toDateString();
+  const list = state.sessions.filter((s) => new Date(s.startedAt).toDateString() === today);
+  if (!list.length) return "";
+  const totalMs = list.reduce((sum, s) => sum + s.elapsedMs, 0);
+  return `
+    <section class="section">
+      <h2>Timed today: ${fmtMinutes(Math.round(totalMs / 60000))}</h2>
+      <ul class="rows">${list.map((s) => `
+        <li>
+          <span class="time">${fmtTime(s.startedAt)}</span>
+          <span class="what">${esc(s.text)}${s.itemText !== s.text ? `<span class="sub">${esc(s.itemText)}</span>` : ""}</span>
+          ${s.elapsedMs > s.goalMinutes * 60000 ? `<span class="tag">Over goal</span>` : ""}
+          <span class="right">${fmtClock(s.elapsedMs)} of ${fmtClock(s.goalMinutes * 60000)}</span>
+        </li>`).join("")}</ul>
+    </section>`;
+}
+
+function renderTimer() {
+  return (state.timer ? renderTimerRunning(state.timer) : renderTimerSetup()) + renderSessions();
+}
+
+/* ---------------------------------------------------------------------
    Main render
    --------------------------------------------------------------------- */
 function render() {
   let html = "";
   switch (ui.view) {
     case "plan": html = renderPlan(); break;
+    case "timer": html = renderTimer(); break;
     case "summary": html = renderSummary(state.history.find((h) => h.id === ui.summaryId)); break;
     case "history": html = renderHistory(); break;
     default: html = renderWork();
   }
   $("#app").innerHTML = html;
 
-  const activeTab = ui.view === "history" || ui.view === "summary" ? "history" : "work";
+  const activeTab = ui.view === "history" || ui.view === "summary" ? "history" : ui.view === "timer" ? "timer" : "work";
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.classList.toggle("active", tab.dataset.view === activeTab);
   });
 
   if (ui.view === "plan") updatePlanTotal();
+  renderTimerStrip();
+  renderAlerts();
+  updateTimerDisplay();
 
   if (ui.focusSelector) {
     const el = document.querySelector(ui.focusSelector);
@@ -724,6 +1395,7 @@ function updateDerived() {
    Events (one listener per type, using data- attributes)
    --------------------------------------------------------------------- */
 document.addEventListener("click", (e) => {
+  ensureAudio(); // any click lets the browser play the timer sound later
   const el = e.target.closest("[data-action]");
   if (!el) return;
   const { action, id } = el.dataset;
@@ -732,8 +1404,40 @@ document.addEventListener("click", (e) => {
     case "nav":
       ui.view = el.dataset.view;
       ui.editingId = null;
+      ui.timerPreselect = null;
       render();
       break;
+    case "timer-for":
+      ui.timerPreselect = id;
+      ui.view = "timer";
+      render();
+      break;
+    case "timer-start": startTimer(); break;
+    case "deadline-edit":
+      ui.deadlineEditId = id;
+      requestNotifyPermission();
+      render();
+      break;
+    case "deadline-close":
+      ui.deadlineEditId = null;
+      render();
+      break;
+    case "deadline-clear": clearDeadline(id); break;
+    case "add-reminder": addReminderFromUi(id); break;
+    case "remove-reminder": removeReminder(id, el.dataset.rem); break;
+    case "dismiss-alert":
+      state.alerts = state.alerts.filter((a) => a.id !== id);
+      saveState();
+      renderAlerts();
+      break;
+    case "timer-pause": togglePause(); break;
+    case "timer-stop": finishTimer(false); break;
+    case "timer-stop-done": finishTimer(true); break;
+    case "goal-chip": {
+      const goal = $("#timer-goal");
+      if (goal) goal.value = el.dataset.min;
+      break;
+    }
     case "open-plan":
       ui.planSelection = new Set();
       ui.view = "plan";
@@ -797,6 +1501,52 @@ document.addEventListener("change", (e) => {
       setEstimate(id, t.value);
       updateDerived();
       break;
+    case "timer-task": {
+      const found = findUnit(t.value);
+      const goal = $("#timer-goal");
+      if (found && found.unit.estimateMinutes && goal) goal.value = found.unit.estimateMinutes;
+      break;
+    }
+    case "deadline-date": {
+      const item = findItem(id);
+      if (!item) break;
+      const hadNone = !item.deadlineDate;
+      item.deadlineDate = t.value || null;
+      if (!item.deadlineDate) {
+        item.deadlineTime = null;
+        item.reminders = [];
+        saveState();
+        render();
+      } else if (hadNone) {
+        if (!item.reminders.length) item.reminders = [newReminder(item, defaultReminderMinutes(item))];
+        saveState();
+        render();
+      } else {
+        rearmReminders(item);
+        saveState();
+        updateDeadlineDerived(id);
+      }
+      break;
+    }
+    case "deadline-time": {
+      const item = findItem(id);
+      if (!item) break;
+      item.deadlineTime = t.value || null;
+      rearmReminders(item);
+      saveState();
+      updateDeadlineDerived(id);
+      break;
+    }
+    case "rem-select": {
+      const custom = $(`#rem-custom-${id}`);
+      if (custom) custom.classList.toggle("hidden", t.value !== "custom");
+      break;
+    }
+    case "sort-mode":
+      state.settings.sort = t.value === "added" ? "added" : "deadline";
+      saveState();
+      render();
+      break;
   }
 });
 
@@ -809,7 +1559,10 @@ document.addEventListener("submit", (e) => {
   if (!text) return;
 
   if (form.dataset.form === "add-item") {
-    addItem(text);
+    const date = $("#new-date");
+    const time = $("#new-time");
+    addItem(text, date ? date.value : "", time ? time.value : "");
+    if (date && date.value) requestNotifyPermission();
     ui.focusSelector = "#new-item";
   } else if (form.dataset.form === "add-step") {
     addStep(form.dataset.id, text);
@@ -842,5 +1595,15 @@ setInterval(() => {
   const el = $("#elapsed");
   if (el && state.currentDay) el.textContent = elapsedLabel(state.currentDay);
 }, 30000);
+
+// The stopwatch ticks once a second.
+setInterval(timerTick, 1000);
+
+// Reminders: check every 30 seconds, and whenever you come back to the tab.
+setInterval(() => { checkReminders(); refreshDueLabels(); }, 30000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) { checkReminders(); refreshDueLabels(); }
+});
+checkReminders();
 
 render();
